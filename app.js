@@ -1420,7 +1420,7 @@
     const sources = [
       { name: "University (UoA)", status: "Live", detail: `${state.university.courses.length} courses · ${state.university.studyLogs.length} study logs`, pct: 100, goto: "university" },
       { name: "Strength & Hiwa Gym", status: "Live", detail: `${state.health.lifts.length} lifts · ${state.health.workoutLogs.length} workouts`, pct: 100, goto: "health" },
-      { name: "Giraffe Viaduct Finance", status: fin.shifts.length ? "Active" : "$0 Ready", detail: `${fin.shifts.length} shifts · ${fin.transactions.length} ledger items`, pct: fin.shifts.length ? 100 : 25, goto: "finance" },
+      { name: "Giraffe Viaduct Finance", status: state.finance.shifts.length ? "Active" : "$0 Ready", detail: `${state.finance.shifts.length} shifts · ${state.finance.transactions.length} ledger items`, pct: state.finance.shifts.length ? 100 : 25, goto: "finance" },
       { name: "Business Navigators", status: "Live", detail: `${getNavHours()} / 60 hrs · ${state.extracurriculars.roles.length} roles`, pct: Math.min(100, Math.round((getNavHours() / 60) * 100)), goto: "extracurriculars" },
       { name: "Google Calendar & Tasks", status: "Synced", detail: `${state.calendarEvents.length} events · ${state.tasks.length} tasks`, pct: 100, goto: "calendar" },
       { name: "Private GitHub Gist Sync", status: gistCfg.token ? "Connected" : "Optional $0", detail: gistCfg.lastSynced ? `Last synced ${gistCfg.lastSynced}` : "Cross-device private sync", pct: gistCfg.token ? 100 : 15, act: "openSync" },
