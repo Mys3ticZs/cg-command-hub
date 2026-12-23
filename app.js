@@ -3,6 +3,13 @@
 (function () {
   const STORAGE_KEY = "cg_hub_glass_v3";
   const GIST_CFG_KEY = "cg_gist_cfg_v1";
+  const GOOGLE_CFG_KEY = "cg_google_cfg_v1";
+
+  function loadGoogleCfg() {
+    try { const raw = localStorage.getItem(GOOGLE_CFG_KEY); if (raw) return JSON.parse(raw); } catch (e) {}
+    return { clientId: "", lastSynced: "" };
+  }
+  function saveGoogleCfg(cfg) { try { localStorage.setItem(GOOGLE_CFG_KEY, JSON.stringify(cfg)); } catch (e) {} }
 
   function clone(obj) { return JSON.parse(JSON.stringify(obj)); }
 
@@ -59,6 +66,9 @@
 
   let state = loadState();
   let gistCfg = loadGistCfg();
+  let googleCfg = loadGoogleCfg();
+  let googleAccessToken = "";
+  let googleTokenClient = null;
   let activeTab = "overview";
   let healthSubTab = "strength"; // 'strength' | 'nutrition' | 'recovery'
   let taskFilter = "All";
@@ -281,6 +291,142 @@
     } catch (err) { showToast("Pull failed: " + err.message); }
   }
 
+  // ---------------- GOOGLE CALENDAR & TASKS LIVE SYNC ($0 GIS OAUTH) ----------------
+
+  function connectAndSyncGoogle() {
+    if (!googleCfg.clientId) {
+      showToast("Paste your free Google OAuth Client ID first");
+      return;
+    }
+    if (!window.google || !window.google.accounts || !window.google.accounts.oauth2) {
+      showToast("Google sign-in script still loading, try again in 2s");
+      return;
+    }
+    try {
+      googleTokenClient = window.google.accounts.oauth2.initTokenClient({
+        client_id: googleCfg.clientId,
+        scope: "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/tasks",
+        callback: async (resp) => {
+          if (resp.error) { showToast("Google auth cancelled: " + resp.error); return; }
+          googleAccessToken = resp.access_token;
+          showToast("Google connected! Syncing Calendar & Tasks...");
+          await pullGoogleCalendarAndTasks();
+        }
+      });
+      googleTokenClient.requestAccessToken({ prompt: googleAccessToken ? "" : "consent" });
+    } catch (err) {
+      showToast("Google OAuth error: " + err.message);
+    }
+  }
+
+  async function pullGoogleCalendarAndTasks() {
+    if (!googleAccessToken) { connectAndSyncGoogle(); return; }
+    try {
+      const headers = { "Authorization": `Bearer ${googleAccessToken}` };
+      const nowIso = new Date(Date.now() - 86400000).toISOString();
+      const calUrl = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(nowIso)}&singleEvents=true&orderBy=startTime&maxResults=50`;
+      const [calRes, taskRes] = await Promise.all([
+        fetch(calUrl, { headers }),
+        fetch("https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?showCompleted=true&maxResults=50", { headers })
+      ]);
+      if (calRes.status === 401 || taskRes.status === 401) {
+        googleAccessToken = "";
+        showToast("Google session expired; click Connect again");
+        return;
+      }
+      let evCount = 0, tCount = 0;
+      if (calRes.ok) {
+        const calData = await calRes.json();
+        const items = calData.items || [];
+        if (items.length > 0) {
+          state.calendarEvents = items.map((ev) => {
+            const isAllDay = Boolean(ev.start && ev.start.date);
+            const dateStr = isAllDay ? ev.start.date : (ev.start && ev.start.dateTime ? ev.start.dateTime.slice(0, 10) : getTodayNZ());
+            const timeStr = isAllDay ? "All Day" : (ev.start && ev.start.dateTime ? ev.start.dateTime.slice(11, 16) : "09:00");
+            return {
+              id: "gcal_" + ev.id,
+              googleEventId: ev.id,
+              date: dateStr,
+              time: timeStr,
+              title: ev.summary || "(Untitled Event)",
+              category: "Google",
+              note: ev.location || (ev.description ? ev.description.replace(/<[^>]+>/g, "").slice(0, 80) : "Synced from Google Calendar")
+            };
+          });
+          evCount = state.calendarEvents.length;
+        }
+      }
+      if (taskRes.ok) {
+        const taskData = await taskRes.json();
+        const tItems = (taskData.items || []).filter((t) => t.title && t.title.trim());
+        if (tItems.length > 0) {
+          state.tasks = tItems.map((t) => ({
+            id: "gtask_" + t.id,
+            googleTaskId: t.id,
+            title: t.title,
+            list: "Google Tasks",
+            due: t.due ? t.due.slice(0, 10) : getTodayNZ(),
+            priority: "Medium",
+            done: t.status === "completed"
+          }));
+          tCount = state.tasks.length;
+        }
+      }
+      googleCfg.lastSynced = new Date().toLocaleTimeString("en-NZ", { hour: "2-digit", minute: "2-digit" });
+      saveGoogleCfg(googleCfg);
+      saveState();
+      render();
+      if (document.getElementById("syncModal").classList.contains("open")) renderSyncModal();
+      showToast(`Synced ${evCount} events & ${tCount} tasks from Google!`);
+    } catch (err) {
+      showToast("Google sync error: " + err.message);
+    }
+  }
+
+  async function pushEventToGoogle(ev) {
+    if (!googleAccessToken) return;
+    try {
+      const body = ev.time === "All Day"
+        ? { summary: ev.title, start: { date: ev.date }, end: { date: ev.date } }
+        : {
+            summary: ev.title,
+            start: { dateTime: `${ev.date}T${ev.time.length === 5 ? ev.time : "10:00"}:00+13:00`, timeZone: "Pacific/Auckland" },
+            end: { dateTime: `${ev.date}T${String(Math.min(23, Number((ev.time || "10:00").slice(0, 2)) + 1)).padStart(2, "0")}:${(ev.time || "10:00").slice(3, 5) || "00"}:00+13:00`, timeZone: "Pacific/Auckland" }
+          };
+      const res = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events", {
+        method: "POST",
+        headers: { "Authorization": `Bearer ${googleAccessToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      if (res.ok) {
+        const created = await res.json();
+        ev.googleEventId = created.id;
+        saveState();
+      }
+    } catch (e) {}
+  }
+
+  async function pushTaskToGoogle(task) {
+    if (!googleAccessToken) return;
+    try {
+      const body = { title: task.title, status: task.done ? "completed" : "needsAction" };
+      if (task.due && /^\d{4}-\d{2}-\d{2}$/.test(task.due)) body.due = task.due + "T00:00:00.000Z";
+      const url = task.googleTaskId
+        ? `https://tasks.googleapis.com/tasks/v1/lists/@default/tasks/${encodeURIComponent(task.googleTaskId)}`
+        : "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks";
+      const res = await fetch(url, {
+        method: task.googleTaskId ? "PATCH" : "POST",
+        headers: { "Authorization": `Bearer ${googleAccessToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      if (res.ok && !task.googleTaskId) {
+        const created = await res.json();
+        task.googleTaskId = created.id;
+        saveState();
+      }
+    } catch (e) {}
+  }
+
   // ---------------- ATHENA OS SVG VISUALIZATIONS ----------------
 
   function renderRingSVG(pct, bigText, subText, accentColor) {
@@ -389,52 +535,58 @@
     const foreCol = col(groupLoad.Forearms, 20);
 
     return `
-      <svg viewBox="0 0 260 210" width="100%" height="205" style="display:block;margin:0 auto;">
+      <svg viewBox="0 0 260 212" width="100%" height="206" style="display:block;margin:0 auto;">
         <!-- FRONT FIGURE -->
         <g transform="translate(18, 6)">
-          <circle cx="48" cy="18" r="11" fill="rgba(255,255,255,0.22)"/>
+          <!-- Head & Neck -->
+          <circle cx="48" cy="16" r="10.5" fill="rgba(255,255,255,0.24)"/>
+          <rect x="43" y="25" width="10" height="10" rx="4" fill="rgba(255,255,255,0.22)"/>
+          <!-- Sloping Upper Traps -->
+          <path d="M 43 31 L 53 31 L 64 38 L 32 38 Z" fill="${trapCol}"><title>Upper Traps (${groupLoad.Traps} kg)</title></path>
           <!-- Shoulders / Delts -->
-          <rect x="20" y="34" width="14" height="18" rx="6" fill="${chestCol}"><title>Delts / Push (${groupLoad.Push} kg)</title></rect>
-          <rect x="62" y="34" width="14" height="18" rx="6" fill="${chestCol}"><title>Delts / Push</title></rect>
+          <rect x="20" y="36" width="13" height="19" rx="6" fill="${chestCol}"><title>Delts / Push (${groupLoad.Push} kg)</title></rect>
+          <rect x="63" y="36" width="13" height="19" rx="6" fill="${chestCol}"><title>Delts / Push</title></rect>
           <!-- Chest -->
-          <rect x="35" y="35" width="26" height="22" rx="7" fill="${chestCol}"><title>Chest (${groupLoad.Push} kg working)</title></rect>
+          <rect x="35" y="37" width="26" height="22" rx="7" fill="${chestCol}"><title>Chest (${groupLoad.Push} kg working)</title></rect>
           <!-- Arms (Biceps) -->
-          <rect x="19" y="54" width="11" height="22" rx="5" fill="${armCol}"><title>Arms (${groupLoad.Arms} kg working)</title></rect>
-          <rect x="66" y="54" width="11" height="22" rx="5" fill="${armCol}"><title>Arms</title></rect>
+          <rect x="19" y="57" width="11" height="21" rx="5" fill="${armCol}"><title>Arms (${groupLoad.Arms} kg working)</title></rect>
+          <rect x="66" y="57" width="11" height="21" rx="5" fill="${armCol}"><title>Arms</title></rect>
           <!-- Forearms -->
-          <rect x="18" y="78" width="10" height="24" rx="5" fill="${foreCol}"><title>Forearms (${groupLoad.Forearms} kg)</title></rect>
-          <rect x="68" y="78" width="10" height="24" rx="5" fill="${foreCol}"><title>Forearms</title></rect>
+          <rect x="18" y="80" width="10" height="23" rx="5" fill="${foreCol}"><title>Forearms (${groupLoad.Forearms} kg)</title></rect>
+          <rect x="68" y="80" width="10" height="23" rx="5" fill="${foreCol}"><title>Forearms</title></rect>
           <!-- Core -->
-          <rect x="37" y="60" width="22" height="34" rx="6" fill="rgba(255,255,255,0.24)"><title>Core</title></rect>
+          <rect x="37" y="61" width="22" height="33" rx="6" fill="rgba(255,255,255,0.24)"><title>Core</title></rect>
           <!-- Quads & Calves -->
           <rect x="33" y="98" width="13" height="40" rx="6" fill="rgba(255,255,255,0.20)"/>
           <rect x="50" y="98" width="13" height="40" rx="6" fill="rgba(255,255,255,0.20)"/>
           <rect x="34" y="141" width="11" height="32" rx="5" fill="rgba(255,255,255,0.16)"/>
           <rect x="51" y="141" width="11" height="32" rx="5" fill="rgba(255,255,255,0.16)"/>
-          <text x="48" y="194" text-anchor="middle" fill="rgba(255,255,255,0.52)" font-size="10" font-weight="600" letter-spacing="1">FRONT</text>
+          <text x="48" y="196" text-anchor="middle" fill="rgba(255,255,255,0.52)" font-size="10" font-weight="600" letter-spacing="1">FRONT</text>
         </g>
 
         <!-- BACK FIGURE -->
         <g transform="translate(144, 6)">
-          <circle cx="48" cy="18" r="11" fill="rgba(255,255,255,0.22)"/>
-          <!-- Traps -->
-          <polygon points="34,34 62,34 55,46 41,46" fill="${trapCol}"><title>Traps (${groupLoad.Traps} kg)</title></polygon>
+          <!-- Head & Neck -->
+          <circle cx="48" cy="16" r="10.5" fill="rgba(255,255,255,0.24)"/>
+          <rect x="43" y="25" width="10" height="10" rx="4" fill="rgba(255,255,255,0.22)"/>
+          <!-- Anatomical Sloping Traps (narrow at neck, wide at shoulders) -->
+          <path d="M 43 31 L 53 31 L 65 40 L 61 45 L 35 45 L 31 40 Z" fill="${trapCol}"><title>Traps (${groupLoad.Traps} kg)</title></path>
+          <!-- Rear Delts / Triceps -->
+          <rect x="19" y="40" width="11" height="32" rx="5.5" fill="${armCol}"><title>Triceps & Rear Delts (${groupLoad.Arms} kg)</title></rect>
+          <rect x="66" y="40" width="11" height="32" rx="5.5" fill="${armCol}"><title>Triceps & Rear Delts</title></rect>
           <!-- Upper Back / Lats -->
-          <rect x="32" y="42" width="32" height="32" rx="8" fill="${backCol}"><title>Back / Seated Rows (${groupLoad.Pull} kg)</title></rect>
-          <!-- Triceps -->
-          <rect x="19" y="44" width="11" height="28" rx="5" fill="${armCol}"><title>Triceps (${groupLoad.Arms} kg)</title></rect>
-          <rect x="66" y="44" width="11" height="28" rx="5" fill="${armCol}"><title>Triceps</title></rect>
+          <rect x="32" y="41" width="32" height="33" rx="8" fill="${backCol}"><title>Back / Seated Rows (${groupLoad.Pull} kg)</title></rect>
           <!-- Forearms -->
           <rect x="18" y="75" width="10" height="25" rx="5" fill="${foreCol}"/>
           <rect x="68" y="75" width="10" height="25" rx="5" fill="${foreCol}"/>
           <!-- Lower Back & Glutes -->
-          <rect x="36" y="76" width="24" height="20" rx="6" fill="rgba(255,255,255,0.20)"/>
+          <rect x="36" y="77" width="24" height="19" rx="6" fill="rgba(255,255,255,0.20)"/>
           <!-- Hamstrings & Calves -->
           <rect x="33" y="99" width="13" height="39" rx="6" fill="rgba(255,255,255,0.18)"/>
           <rect x="50" y="99" width="13" height="39" rx="6" fill="rgba(255,255,255,0.18)"/>
           <rect x="34" y="141" width="11" height="32" rx="5" fill="rgba(255,255,255,0.15)"/>
           <rect x="51" y="141" width="11" height="32" rx="5" fill="rgba(255,255,255,0.15)"/>
-          <text x="48" y="194" text-anchor="middle" fill="rgba(255,255,255,0.52)" font-size="10" font-weight="600" letter-spacing="1">BACK</text>
+          <text x="48" y="196" text-anchor="middle" fill="rgba(255,255,255,0.52)" font-size="10" font-weight="600" letter-spacing="1">BACK</text>
         </g>
       </svg>
     `;
@@ -514,7 +666,7 @@
       overview: {
         kicker: `${dateLbl} · Auckland CBD · Cg OS 2027`,
         title: `Momentum is <span class="hero-dim">on track.</span><br>Readiness is ${readiness}.`,
-        meta: `GPA ${Number(state.profile.currentGpa).toFixed(2)} -> ${proj.toFixed(2)} proj  <span class="hero-sep">/</span>  ${state.university.courses.length} courses  <span class="hero-sep">/</span>  ${m102Days}d to MATHS 102  <span class="hero-sep">/</span>  Giraffe ${fmtMoney(fin.grossShiftPay)}`,
+        meta: `Navigators ${navHrs} / 60 hrs  <span class="hero-sep">/</span>  ${state.university.courses.length} active courses  <span class="hero-sep">/</span>  ${m102Days}d to MATHS 102  <span class="hero-sep">/</span>  Giraffe ${fmtMoney(fin.grossShiftPay)}`,
         priBtn: "+ Quick Log", priAct: "openModal:study"
       },
       health: {
@@ -629,15 +781,22 @@
           </div>
         </div>
 
-        <div class="glass-card clickable" data-goto="university">
+        <div class="glass-card clickable" data-goto="extracurriculars">
           <div class="card-top">
-            <span class="card-kicker">GPA TRAJECTORY</span>
-            <span class="status-chip">${proj >= 5.0 ? "Hits 5.0+" : "Proj " + proj.toFixed(2)}</span>
+            <span class="card-kicker">LEADERSHIP & NAVIGATORS</span>
+            <span class="status-chip">${Math.min(100, Math.round((getNavHours() / 60) * 100))}% of 60h</span>
           </div>
-          <div class="metric-huge">${Number(state.profile.currentGpa).toFixed(2)}<span class="metric-unit">-> ${proj.toFixed(2)}</span></div>
-          <div class="metric-sub">Live from ${state.university.courses.length} active courses</div>
-          <div style="margin-top:auto;padding-top:6px;">
-            ${renderHoverLineChart("ov_gpa", gpaPts, { min: 4.0, max: 6.2, goal: 5.0, dec: 2, height: 118 })}
+          <div class="metric-huge">${getNavHours()}<span class="metric-unit">/ 60 hrs</span></div>
+          <div class="metric-sub">${state.extracurriculars.roles.length} active 2027 leadership & venture roles</div>
+          <div style="margin-top:auto;padding-top:10px;">
+            ${renderPillBarsSVG(
+              state.extracurriculars.pillars.map((p) => ({
+                label: p.slice(0, 4),
+                val: state.extracurriculars.activityLogs.filter((l) => l.pillar === p).reduce((s, x) => s + Number(x.hours || 0), 0)
+              })),
+              16,
+              0
+            )}
           </div>
         </div>
 
@@ -1314,7 +1473,8 @@
         <div class="glass-card">
           <div class="card-top">
             <span class="card-kicker">SCHEDULE · ${months[calMonth].toUpperCase()} ${calYear}</span>
-            <div style="display:flex;gap:6px;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="pill-btn pill-btn-white pill-btn-sm" id="calGoogleSyncBtn">${googleAccessToken ? "Sync Google Now" : "Connect Google"}</button>
               <button class="pill-btn pill-btn-sm" id="calPrevBtn">&lt;</button>
               <button class="pill-btn pill-btn-sm" id="calClearBtn">${selectedDate ? "All" : "Today"}</button>
               <button class="pill-btn pill-btn-sm" id="calNextBtn">&gt;</button>
@@ -1645,6 +1805,18 @@
         <button class="pill-btn pill-btn-sm" id="modalImportBtn">Import JSON Backup</button>
         <button class="pill-btn pill-btn-danger pill-btn-sm" id="modalResetBtn">Reset Defaults</button>
       </div>
+      <div style="border-top:1px solid rgba(255,255,255,0.12);padding-top:14px;margin-bottom:14px;">
+        <div class="card-kicker" style="margin-bottom:6px;">GOOGLE CALENDAR & TASKS LIVE SYNC ($0) ${googleCfg.lastSynced ? "· Synced " + esc(googleCfg.lastSynced) : ""}</div>
+        <form id="googleCfgForm" style="display:flex;flex-direction:column;gap:8px;">
+          <input class="g-input" name="clientId" placeholder="Google OAuth Web Client ID (xxx.apps.googleusercontent.com)" value="${esc(googleCfg.clientId)}" />
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="pill-btn pill-btn-sm" type="submit">Save Client ID</button>
+            <button class="pill-btn pill-btn-white pill-btn-sm" type="button" id="googleConnectBtn">${googleAccessToken ? "Sync Calendar & Tasks Now" : "Connect & Sync Google"}</button>
+          </div>
+        </form>
+        <div class="row-sub" style="margin-top:6px;">100% free via Google Cloud OAuth (origin: <code>https://mys3ticzs.github.io</code>). Syncs Calendar events & Google Tasks 2-way.</div>
+      </div>
+
       <div style="border-top:1px solid rgba(255,255,255,0.12);padding-top:14px;">
         <div class="card-kicker" style="margin-bottom:8px;">OPTIONAL: PRIVATE GITHUB GIST SYNC ${gistCfg.lastSynced ? "· Last " + esc(gistCfg.lastSynced) : ""}</div>
         <form id="gistCfgForm" style="display:flex;flex-direction:column;gap:8px;">
@@ -1659,6 +1831,13 @@
     document.getElementById("modalExportBtn").onclick = () => { downloadBlob(JSON.stringify(state, null, 2), "cg_command_hub_backup.json", "application/json"); showToast("Backup JSON exported"); };
     document.getElementById("modalImportBtn").onclick = () => document.getElementById("importJsonInput").click();
     document.getElementById("modalResetBtn").onclick = () => { if (confirm("Reset dashboard back to initial defaults?")) { localStorage.removeItem(STORAGE_KEY); state = loadState(); closeSyncModal(); render(); showToast("Dashboard reset"); } };
+    document.getElementById("googleCfgForm").onsubmit = (e) => { e.preventDefault(); googleCfg.clientId = String(new FormData(e.target).get("clientId") || "").trim(); saveGoogleCfg(googleCfg); showToast("Google Client ID saved"); };
+    document.getElementById("googleConnectBtn").onclick = () => {
+      const inp = document.querySelector("#googleCfgForm input[name='clientId']");
+      if (inp && inp.value.trim()) { googleCfg.clientId = inp.value.trim(); saveGoogleCfg(googleCfg); }
+      if (googleAccessToken) pullGoogleCalendarAndTasks();
+      else connectAndSyncGoogle();
+    };
     document.getElementById("gistCfgForm").onsubmit = (e) => { e.preventDefault(); const fd = new FormData(e.target); gistCfg.token = String(fd.get("token") || "").trim(); gistCfg.gistId = String(fd.get("gistId") || "").trim(); gistCfg.autoSync = Boolean(fd.get("autoSync")); saveGistCfg(gistCfg); showToast("Gist settings saved"); };
     document.getElementById("gistPushBtn").onclick = () => pushToGist(false);
     document.getElementById("gistPullBtn").onclick = () => pullFromGist();
@@ -1793,13 +1972,19 @@
     if (clr) clr.onclick = () => { if (selectedDate) selectedDate = ""; else { const td = getTodayNZ().split("-").map(Number); calYear = td[0]; calMonth = td[1] - 1; } render(); };
     document.querySelectorAll("[data-cal-date]").forEach(c => c.onclick = () => { selectedDate = selectedDate === c.dataset.calDate ? "" : c.dataset.calDate; render(); });
     document.querySelectorAll("[data-ev-del]").forEach(b => b.onclick = () => { state.calendarEvents = state.calendarEvents.filter(x => x.id !== b.dataset.evDel); saveState(); render(); showToast("Event deleted"); });
+    const calSyncBtn = document.getElementById("calGoogleSyncBtn");
+    if (calSyncBtn) calSyncBtn.onclick = () => {
+      if (!googleCfg.clientId) openSyncModal();
+      else if (googleAccessToken) pullGoogleCalendarAndTasks();
+      else connectAndSyncGoogle();
+    };
     const evForm = document.getElementById("addEventForm");
-    if (evForm) evForm.onsubmit = (e) => { e.preventDefault(); const fd = new FormData(evForm); state.calendarEvents.push({ id: uid("ev"), date: fd.get("date"), time: fd.get("time") || "10:00", title: fd.get("title"), category: "Personal", note: "Added locally" }); saveState(); render(); showToast("Event added"); };
+    if (evForm) evForm.onsubmit = (e) => { e.preventDefault(); const fd = new FormData(evForm); const ev = { id: uid("ev"), date: fd.get("date"), time: fd.get("time") || "10:00", title: fd.get("title"), category: "Personal", note: "Added locally" }; state.calendarEvents.push(ev); pushEventToGoogle(ev); saveState(); render(); showToast(googleAccessToken ? "Event added & pushed to Google" : "Event added"); };
     document.querySelectorAll("[data-task-filter]").forEach(b => b.onclick = () => { taskFilter = b.dataset.taskFilter; render(); });
-    document.querySelectorAll("[data-task-toggle]").forEach(cb => cb.onchange = () => { const t = state.tasks.find(x => x.id === cb.dataset.taskToggle); if (t) { t.done = cb.checked; saveState(); render(); } });
+    document.querySelectorAll("[data-task-toggle]").forEach(cb => cb.onchange = () => { const t = state.tasks.find(x => x.id === cb.dataset.taskToggle); if (t) { t.done = cb.checked; pushTaskToGoogle(t); saveState(); render(); } });
     document.querySelectorAll("[data-task-del]").forEach(b => b.onclick = () => { state.tasks = state.tasks.filter(x => x.id !== b.dataset.taskDel); saveState(); render(); });
     const tForm = document.getElementById("addTaskForm");
-    if (tForm) tForm.onsubmit = (e) => { e.preventDefault(); const fd = new FormData(tForm); state.tasks.unshift({ id: uid("t"), title: fd.get("title"), list: fd.get("list"), due: getTodayNZ(), priority: "Medium", done: false }); saveState(); render(); showToast("Task added"); };
+    if (tForm) tForm.onsubmit = (e) => { e.preventDefault(); const fd = new FormData(tForm); const nt = { id: uid("t"), title: fd.get("title"), list: fd.get("list"), due: getTodayNZ(), priority: "Medium", done: false }; state.tasks.unshift(nt); pushTaskToGoogle(nt); saveState(); render(); showToast(googleAccessToken ? "Task added & pushed to Google" : "Task added"); };
 
     // Goals CRUD
     const cgBtn = document.getElementById("closeAddGoalBtn"); if (cgBtn) cgBtn.onclick = () => { showAddGoal = false; render(); };
