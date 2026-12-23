@@ -106,6 +106,7 @@ body[data-scene="dusk"] .bg-scrim {
   position: sticky;
   top: 20px;
   height: calc(100vh - 40px);
+  z-index: 40;
   box-shadow: 0 22px 52px rgba(0, 0, 0, 0.36);
 }
 
@@ -221,7 +222,19 @@ body[data-scene="dusk"] .bg-scrim {
   display: flex;
   flex-direction: column;
   gap: 18px;
+  position: relative;
+  z-index: 1;
 }
+
+/* Subtle Frosted Scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
+}
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.22); border-radius: 999px; }
+*::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.38); }
 
 /* Editorial Hero Header */
 .hero-header {
