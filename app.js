@@ -305,7 +305,7 @@
     try {
       googleTokenClient = window.google.accounts.oauth2.initTokenClient({
         client_id: googleCfg.clientId,
-        scope: "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/tasks",
+        scope: "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks",
         callback: async (resp) => {
           if (resp.error) { showToast("Google auth cancelled: " + resp.error); return; }
           googleAccessToken = resp.access_token;
@@ -323,61 +323,113 @@
     if (!googleAccessToken) { connectAndSyncGoogle(); return; }
     try {
       const headers = { "Authorization": `Bearer ${googleAccessToken}` };
-      const nowIso = new Date(Date.now() - 86400000).toISOString();
-      const calUrl = `https://www.googleapis.com/calendar/v3/calendars/primary/events?timeMin=${encodeURIComponent(nowIso)}&singleEvents=true&orderBy=startTime&maxResults=50`;
-      const [calRes, taskRes] = await Promise.all([
-        fetch(calUrl, { headers }),
-        fetch("https://tasks.googleapis.com/tasks/v1/lists/@default/tasks?showCompleted=true&maxResults=50", { headers })
-      ]);
-      if (calRes.status === 401 || taskRes.status === 401) {
-        googleAccessToken = "";
-        showToast("Google session expired; click Connect again");
-        return;
-      }
+      const minIso = new Date(Date.now() - 7 * 86400000).toISOString();
+      const maxIso = new Date(Date.now() + 90 * 86400000).toISOString();
+      const errs = [];
       let evCount = 0, tCount = 0;
-      if (calRes.ok) {
+
+      // 1) Calendar: fetch primary (and any secondary calendars if calendarList succeeds)
+      let calIds = [{ id: "primary", name: "Primary" }];
+      try {
+        const listRes = await fetch("https://www.googleapis.com/calendar/v3/users/me/calendarList", { headers });
+        if (listRes.status === 401) { googleAccessToken = ""; showToast("Google session expired; click Connect again"); return; }
+        if (listRes.ok) {
+          const listData = await listRes.json();
+          const chosen = (listData.items || []).filter((c) => c.selected !== false);
+          if (chosen.length > 0) calIds = chosen.map((c) => ({ id: c.id, name: c.summary || "Calendar" }));
+        } else {
+          const errBody = await listRes.json().catch(() => ({}));
+          const msg = (errBody.error && errBody.error.message) || ("HTTP " + listRes.status);
+          if (listRes.status === 403 && /not been used|disabled|enable/i.test(msg)) {
+            errs.push("Enable Google Calendar API in Google Cloud Console");
+          } else {
+            errs.push("Calendar list: " + listRes.status);
+          }
+        }
+      } catch (e) {}
+
+      const mergedEvents = [];
+      for (const cal of calIds) {
+        const calUrl = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events?timeMin=${encodeURIComponent(minIso)}&timeMax=${encodeURIComponent(maxIso)}&singleEvents=true&orderBy=startTime&maxResults=60`;
+        const calRes = await fetch(calUrl, { headers });
+        if (calRes.status === 401) { googleAccessToken = ""; showToast("Google session expired; click Connect again"); return; }
+        if (!calRes.ok) {
+          const errBody = await calRes.json().catch(() => ({}));
+          const msg = (errBody.error && errBody.error.message) || ("HTTP " + calRes.status);
+          if (cal.id === "primary") {
+            errs.push(calRes.status === 403 && /not been used|disabled|enable/i.test(msg) ? "Enable Google Calendar API" : "Calendar: " + msg.slice(0, 60));
+          }
+          continue;
+        }
         const calData = await calRes.json();
-        const items = calData.items || [];
-        if (items.length > 0) {
-          state.calendarEvents = items.map((ev) => {
-            const isAllDay = Boolean(ev.start && ev.start.date);
-            const dateStr = isAllDay ? ev.start.date : (ev.start && ev.start.dateTime ? ev.start.dateTime.slice(0, 10) : getTodayNZ());
-            const timeStr = isAllDay ? "All Day" : (ev.start && ev.start.dateTime ? ev.start.dateTime.slice(11, 16) : "09:00");
-            return {
-              id: "gcal_" + ev.id,
-              googleEventId: ev.id,
-              date: dateStr,
-              time: timeStr,
-              title: ev.summary || "(Untitled Event)",
-              category: "Google",
-              note: ev.location || (ev.description ? ev.description.replace(/<[^>]+>/g, "").slice(0, 80) : "Synced from Google Calendar")
-            };
+        (calData.items || []).forEach((ev) => {
+          const isAllDay = Boolean(ev.start && ev.start.date);
+          const dateStr = isAllDay ? ev.start.date : (ev.start && ev.start.dateTime ? ev.start.dateTime.slice(0, 10) : getTodayNZ());
+          const timeStr = isAllDay ? "All Day" : (ev.start && ev.start.dateTime ? ev.start.dateTime.slice(11, 16) : "09:00");
+          mergedEvents.push({
+            id: "gcal_" + ev.id,
+            googleEventId: ev.id,
+            date: dateStr,
+            time: timeStr,
+            title: ev.summary || "(Untitled Event)",
+            category: cal.name,
+            note: ev.location || (ev.description ? ev.description.replace(/<[^>]+>/g, "").slice(0, 80) : cal.name)
           });
-          evCount = state.calendarEvents.length;
+        });
+      }
+      if (mergedEvents.length > 0) {
+        mergedEvents.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+        state.calendarEvents = mergedEvents;
+        evCount = mergedEvents.length;
+      }
+
+      // 2) Google Tasks: fetch ALL task lists
+      const tListsRes = await fetch("https://tasks.googleapis.com/tasks/v1/users/@me/lists", { headers });
+      if (tListsRes.status === 401) { googleAccessToken = ""; showToast("Google session expired; click Connect again"); return; }
+      if (!tListsRes.ok) {
+        const errBody = await tListsRes.json().catch(() => ({}));
+        const msg = (errBody.error && errBody.error.message) || ("HTTP " + tListsRes.status);
+        errs.push(tListsRes.status === 403 && /not been used|disabled|enable/i.test(msg) ? "Enable Google Tasks API" : "Tasks: " + msg.slice(0, 60));
+      } else {
+        const tListsData = await tListsRes.json();
+        const tLists = tListsData.items || [];
+        const mergedTasks = [];
+        for (const tl of tLists) {
+          const taskRes = await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(tl.id)}/tasks?showCompleted=true&showHidden=false&maxResults=50`, { headers });
+          if (!taskRes.ok) continue;
+          const taskData = await taskRes.json();
+          (taskData.items || []).filter((t) => t.title && t.title.trim()).forEach((t) => {
+            mergedTasks.push({
+              id: "gtask_" + t.id,
+              googleTaskId: t.id,
+              title: t.title,
+              list: tl.title || "Google Tasks",
+              due: t.due ? t.due.slice(0, 10) : getTodayNZ(),
+              priority: "Medium",
+              done: t.status === "completed"
+            });
+          });
+        }
+        if (mergedTasks.length > 0) {
+          state.tasks = mergedTasks;
+          tCount = mergedTasks.length;
         }
       }
-      if (taskRes.ok) {
-        const taskData = await taskRes.json();
-        const tItems = (taskData.items || []).filter((t) => t.title && t.title.trim());
-        if (tItems.length > 0) {
-          state.tasks = tItems.map((t) => ({
-            id: "gtask_" + t.id,
-            googleTaskId: t.id,
-            title: t.title,
-            list: "Google Tasks",
-            due: t.due ? t.due.slice(0, 10) : getTodayNZ(),
-            priority: "Medium",
-            done: t.status === "completed"
-          }));
-          tCount = state.tasks.length;
-        }
+
+      if (evCount > 0 || tCount > 0) {
+        googleCfg.lastSynced = new Date().toLocaleTimeString("en-NZ", { hour: "2-digit", minute: "2-digit" });
+        saveGoogleCfg(googleCfg);
+        saveState();
       }
-      googleCfg.lastSynced = new Date().toLocaleTimeString("en-NZ", { hour: "2-digit", minute: "2-digit" });
-      saveGoogleCfg(googleCfg);
-      saveState();
       render();
       if (document.getElementById("syncModal").classList.contains("open")) renderSyncModal();
-      showToast(`Synced ${evCount} events & ${tCount} tasks from Google!`);
+      if (errs.length > 0) {
+        showToast("Sync note: " + errs.join(" | "));
+      } else if (evCount === 0 && tCount === 0) {
+        showToast("Connected, but 0 events/tasks found in range");
+      } else {
+        showToast(`Synced ${evCount} events & ${tCount} tasks from Google!`);
+      }
     } catch (err) {
       showToast("Google sync error: " + err.message);
     }
