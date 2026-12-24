@@ -4,12 +4,45 @@
   const STORAGE_KEY = "cg_hub_glass_v3";
   const GIST_CFG_KEY = "cg_gist_cfg_v1";
   const GOOGLE_CFG_KEY = "cg_google_cfg_v1";
+  const GOOGLE_TOK_KEY = "cg_google_tok_v1";
 
   function loadGoogleCfg() {
     try { const raw = localStorage.getItem(GOOGLE_CFG_KEY); if (raw) return JSON.parse(raw); } catch (e) {}
-    return { clientId: "", lastSynced: "" };
+    return { clientId: "", lastSynced: "", everConnected: false };
   }
   function saveGoogleCfg(cfg) { try { localStorage.setItem(GOOGLE_CFG_KEY, JSON.stringify(cfg)); } catch (e) {} }
+
+  function loadGoogleToken() {
+    try {
+      const raw = localStorage.getItem(GOOGLE_TOK_KEY);
+      if (!raw) return { token: "", expiresAt: 0 };
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.token && Number(parsed.expiresAt) > Date.now()) {
+        return { token: String(parsed.token), expiresAt: Number(parsed.expiresAt) };
+      }
+      localStorage.removeItem(GOOGLE_TOK_KEY);
+    } catch (e) {}
+    return { token: "", expiresAt: 0 };
+  }
+  function saveGoogleToken(token, expiresInSec) {
+    const expiresAt = Date.now() + Math.max(60, (Number(expiresInSec) || 3500) - 120) * 1000;
+    googleAccessToken = token;
+    googleTokenExpiresAt = expiresAt;
+    try { localStorage.setItem(GOOGLE_TOK_KEY, JSON.stringify({ token, expiresAt })); } catch (e) {}
+  }
+  function clearGoogleToken() {
+    googleAccessToken = "";
+    googleTokenExpiresAt = 0;
+    try { localStorage.removeItem(GOOGLE_TOK_KEY); } catch (e) {}
+  }
+  function getGoogleToken() {
+    if (!googleAccessToken) return "";
+    if (googleTokenExpiresAt && Date.now() >= googleTokenExpiresAt) {
+      clearGoogleToken();
+      return "";
+    }
+    return googleAccessToken;
+  }
 
   function clone(obj) { return JSON.parse(JSON.stringify(obj)); }
 
@@ -67,8 +100,12 @@
   let state = loadState();
   let gistCfg = loadGistCfg();
   let googleCfg = loadGoogleCfg();
-  let googleAccessToken = "";
+  const restoredTok = loadGoogleToken();
+  let googleAccessToken = restoredTok.token;
+  let googleTokenExpiresAt = restoredTok.expiresAt;
   let googleTokenClient = null;
+  let googlePullInFlight = false;
+  let lastAutoPullMs = 0;
   let activeTab = "overview";
   let healthSubTab = "strength"; // 'strength' | 'nutrition' | 'recovery'
   let taskFilter = "All";
@@ -293,7 +330,37 @@
 
   // ---------------- GOOGLE CALENDAR & TASKS LIVE SYNC ($0 GIS OAUTH) ----------------
 
-  function connectAndSyncGoogle() {
+  function addDaysISO(isoDate, days) {
+    const parts = String(isoDate || getTodayNZ()).split("-").map(Number);
+    const d = new Date(Date.UTC(parts[0] || 2026, (parts[1] || 1) - 1, (parts[2] || 1) + days));
+    return d.toISOString().slice(0, 10);
+  }
+
+  function normalizeTimeHHMM(raw) {
+    const s = String(raw || "").trim();
+    if (/^all\s*day$/i.test(s)) return "All Day";
+    const m = s.match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return "10:00";
+    const hh = Math.min(23, Math.max(0, Number(m[1])));
+    const mm = Math.min(59, Math.max(0, Number(m[2])));
+    return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+  }
+
+  function getNZOffsetForDate(isoDate) {
+    try {
+      const probe = new Date(`${isoDate}T12:00:00Z`);
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: "Pacific/Auckland",
+        timeZoneName: "shortOffset"
+      }).formatToParts(probe);
+      const tz = (parts.find((p) => p.type === "timeZoneName") || {}).value || "GMT+13";
+      const m = tz.match(/GMT([+-])(\d{1,2})(?::?(\d{2}))?/);
+      if (m) return `${m[1]}${m[2].padStart(2, "0")}:${(m[3] || "00").padStart(2, "0")}`;
+    } catch (e) {}
+    return "+13:00";
+  }
+
+  function connectAndSyncGoogle(forceConsent) {
     if (!googleCfg.clientId) {
       showToast("Paste your free Google OAuth Client ID first");
       return;
@@ -307,32 +374,78 @@
         client_id: googleCfg.clientId,
         scope: "https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks",
         callback: async (resp) => {
-          if (resp.error) { showToast("Google auth cancelled: " + resp.error); return; }
-          googleAccessToken = resp.access_token;
+          if (resp.error) {
+            if (!forceConsent && /consent|interaction|login/i.test(String(resp.error))) {
+              connectAndSyncGoogle(true);
+              return;
+            }
+            showToast("Google auth cancelled: " + resp.error);
+            return;
+          }
+          saveGoogleToken(resp.access_token, resp.expires_in);
+          googleCfg.everConnected = true;
+          saveGoogleCfg(googleCfg);
           showToast("Google connected! Syncing Calendar & Tasks...");
-          await pullGoogleCalendarAndTasks();
+          await pullGoogleCalendarAndTasks({ silent: false });
         }
       });
-      googleTokenClient.requestAccessToken({ prompt: googleAccessToken ? "" : "consent" });
+      const promptMode = forceConsent ? "consent" : (googleCfg.everConnected ? "" : "consent");
+      googleTokenClient.requestAccessToken({ prompt: promptMode });
     } catch (err) {
       showToast("Google OAuth error: " + err.message);
     }
   }
 
-  async function pullGoogleCalendarAndTasks() {
-    if (!googleAccessToken) { connectAndSyncGoogle(); return; }
+  function maybeAutoPullGoogle(force) {
+    if (!getGoogleToken() || googlePullInFlight) return;
+    if (!force && Date.now() - lastAutoPullMs < 12000) return;
+    pullGoogleCalendarAndTasks({ silent: true });
+  }
+
+  async function flushPendingLocalToGoogle() {
+    const tok = getGoogleToken();
+    if (!tok) return;
+    const pendingEvents = state.calendarEvents.filter((ev) => ev.localPending && !ev.googleEventId);
+    for (const ev of pendingEvents) {
+      await pushEventToGoogle(ev, { silent: true });
+    }
+    const pendingTasks = state.tasks.filter((t) => t.localPending && !t.googleTaskId);
+    for (const t of pendingTasks) {
+      await pushTaskToGoogle(t, { silent: true });
+    }
+  }
+
+  async function pullGoogleCalendarAndTasks(opts) {
+    const silent = Boolean(opts && opts.silent);
+    const tok = getGoogleToken();
+    if (!tok) {
+      if (!silent) connectAndSyncGoogle(false);
+      return;
+    }
+    if (googlePullInFlight) return;
+    googlePullInFlight = true;
+    lastAutoPullMs = Date.now();
     try {
-      const headers = { "Authorization": `Bearer ${googleAccessToken}` };
-      const minIso = new Date(Date.now() - 7 * 86400000).toISOString();
-      const maxIso = new Date(Date.now() + 90 * 86400000).toISOString();
+      await flushPendingLocalToGoogle();
+      const activeTok = getGoogleToken();
+      if (!activeTok) return;
+      const headers = { "Authorization": `Bearer ${activeTok}` };
+      const minIso = new Date(Date.now() - 30 * 86400000).toISOString();
+      const maxIso = new Date(Date.now() + 180 * 86400000).toISOString();
       const errs = [];
       let evCount = 0, tCount = 0;
+      let calOk = false, tasksOk = false;
 
-      // 1) Calendar: fetch primary (and any secondary calendars if calendarList succeeds)
+      // 1) Calendar: fetch primary (and any selected secondary calendars)
       let calIds = [{ id: "primary", name: "Primary" }];
       try {
         const listRes = await fetch("https://www.googleapis.com/calendar/v3/users/me/calendarList", { headers });
-        if (listRes.status === 401) { googleAccessToken = ""; showToast("Google session expired; click Connect again"); return; }
+        if (listRes.status === 401) {
+          clearGoogleToken();
+          render();
+          if (!silent) showToast("Google session expired; click Reconnect Google");
+          return;
+        }
         if (listRes.ok) {
           const listData = await listRes.json();
           const chosen = (listData.items || []).filter((c) => c.selected !== false);
@@ -340,35 +453,46 @@
         } else {
           const errBody = await listRes.json().catch(() => ({}));
           const msg = (errBody.error && errBody.error.message) || ("HTTP " + listRes.status);
-          if (listRes.status === 403 && /not been used|disabled|enable/i.test(msg)) {
-            errs.push("Enable Google Calendar API in Google Cloud Console");
-          } else {
-            errs.push("Calendar list: " + listRes.status);
-          }
+          errs.push(listRes.status === 403 && /not been used|disabled|enable/i.test(msg)
+            ? "Enable Google Calendar API in Google Cloud Console"
+            : "Calendar list: " + listRes.status);
         }
       } catch (e) {}
 
       const mergedEvents = [];
+      const seenEvIds = new Set();
       for (const cal of calIds) {
-        const calUrl = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events?timeMin=${encodeURIComponent(minIso)}&timeMax=${encodeURIComponent(maxIso)}&singleEvents=true&orderBy=startTime&maxResults=60`;
+        const calUrl = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(cal.id)}/events?timeMin=${encodeURIComponent(minIso)}&timeMax=${encodeURIComponent(maxIso)}&singleEvents=true&orderBy=startTime&maxResults=150`;
         const calRes = await fetch(calUrl, { headers });
-        if (calRes.status === 401) { googleAccessToken = ""; showToast("Google session expired; click Connect again"); return; }
+        if (calRes.status === 401) {
+          clearGoogleToken();
+          render();
+          if (!silent) showToast("Google session expired; click Reconnect Google");
+          return;
+        }
         if (!calRes.ok) {
           const errBody = await calRes.json().catch(() => ({}));
           const msg = (errBody.error && errBody.error.message) || ("HTTP " + calRes.status);
           if (cal.id === "primary") {
-            errs.push(calRes.status === 403 && /not been used|disabled|enable/i.test(msg) ? "Enable Google Calendar API" : "Calendar: " + msg.slice(0, 60));
+            errs.push(calRes.status === 403 && /not been used|disabled|enable/i.test(msg)
+              ? "Enable Google Calendar API"
+              : "Calendar: " + msg.slice(0, 60));
           }
           continue;
         }
+        calOk = true;
         const calData = await calRes.json();
-        (calData.items || []).forEach((ev) => {
+        (calData.items || []).filter((ev) => ev.status !== "cancelled").forEach((ev) => {
+          const uniq = cal.id + "|" + ev.id;
+          if (seenEvIds.has(uniq)) return;
+          seenEvIds.add(uniq);
           const isAllDay = Boolean(ev.start && ev.start.date);
           const dateStr = isAllDay ? ev.start.date : (ev.start && ev.start.dateTime ? ev.start.dateTime.slice(0, 10) : getTodayNZ());
           const timeStr = isAllDay ? "All Day" : (ev.start && ev.start.dateTime ? ev.start.dateTime.slice(11, 16) : "09:00");
           mergedEvents.push({
             id: "gcal_" + ev.id,
             googleEventId: ev.id,
+            googleCalendarId: cal.id,
             date: dateStr,
             time: timeStr,
             title: ev.summary || "(Untitled Event)",
@@ -377,31 +501,42 @@
           });
         });
       }
-      if (mergedEvents.length > 0) {
-        mergedEvents.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
-        state.calendarEvents = mergedEvents;
+      if (calOk) {
+        const unsyncedLocalEvs = state.calendarEvents.filter((ev) => ev.localPending && !ev.googleEventId);
+        const combined = [...mergedEvents, ...unsyncedLocalEvs];
+        combined.sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+        state.calendarEvents = combined;
         evCount = mergedEvents.length;
       }
 
       // 2) Google Tasks: fetch ALL task lists
       const tListsRes = await fetch("https://tasks.googleapis.com/tasks/v1/users/@me/lists", { headers });
-      if (tListsRes.status === 401) { googleAccessToken = ""; showToast("Google session expired; click Connect again"); return; }
+      if (tListsRes.status === 401) {
+        clearGoogleToken();
+        render();
+        if (!silent) showToast("Google session expired; click Reconnect Google");
+        return;
+      }
       if (!tListsRes.ok) {
         const errBody = await tListsRes.json().catch(() => ({}));
         const msg = (errBody.error && errBody.error.message) || ("HTTP " + tListsRes.status);
-        errs.push(tListsRes.status === 403 && /not been used|disabled|enable/i.test(msg) ? "Enable Google Tasks API" : "Tasks: " + msg.slice(0, 60));
+        errs.push(tListsRes.status === 403 && /not been used|disabled|enable/i.test(msg)
+          ? "Enable Google Tasks API"
+          : "Tasks: " + msg.slice(0, 60));
       } else {
+        tasksOk = true;
         const tListsData = await tListsRes.json();
         const tLists = tListsData.items || [];
         const mergedTasks = [];
         for (const tl of tLists) {
-          const taskRes = await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(tl.id)}/tasks?showCompleted=true&showHidden=false&maxResults=50`, { headers });
+          const taskRes = await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(tl.id)}/tasks?showCompleted=true&showHidden=false&maxResults=100`, { headers });
           if (!taskRes.ok) continue;
           const taskData = await taskRes.json();
-          (taskData.items || []).filter((t) => t.title && t.title.trim()).forEach((t) => {
+          (taskData.items || []).filter((t) => t.title && t.title.trim() && !t.deleted).forEach((t) => {
             mergedTasks.push({
               id: "gtask_" + t.id,
               googleTaskId: t.id,
+              googleListId: tl.id,
               title: t.title,
               list: tl.title || "Google Tasks",
               due: t.due ? t.due.slice(0, 10) : getTodayNZ(),
@@ -410,71 +545,197 @@
             });
           });
         }
-        if (mergedTasks.length > 0) {
-          state.tasks = mergedTasks;
-          tCount = mergedTasks.length;
-        }
+        const unsyncedLocalTasks = state.tasks.filter((t) => t.localPending && !t.googleTaskId);
+        state.tasks = [...unsyncedLocalTasks, ...mergedTasks];
+        tCount = mergedTasks.length;
       }
 
-      if (evCount > 0 || tCount > 0) {
+      if (calOk || tasksOk) {
         googleCfg.lastSynced = new Date().toLocaleTimeString("en-NZ", { hour: "2-digit", minute: "2-digit" });
         saveGoogleCfg(googleCfg);
         saveState();
       }
       render();
       if (document.getElementById("syncModal").classList.contains("open")) renderSyncModal();
-      if (errs.length > 0) {
-        showToast("Sync note: " + errs.join(" | "));
-      } else if (evCount === 0 && tCount === 0) {
-        showToast("Connected, but 0 events/tasks found in range");
-      } else {
-        showToast(`Synced ${evCount} events & ${tCount} tasks from Google!`);
+      if (!silent) {
+        if (errs.length > 0) showToast("Sync note: " + errs.join(" | "));
+        else showToast(`Synced ${evCount} events & ${tCount} tasks from Google!`);
       }
     } catch (err) {
-      showToast("Google sync error: " + err.message);
+      if (!silent) showToast("Google sync error: " + err.message);
+    } finally {
+      googlePullInFlight = false;
     }
   }
 
-  async function pushEventToGoogle(ev) {
-    if (!googleAccessToken) return;
+  async function pushEventToGoogle(ev, opts) {
+    const silent = Boolean(opts && opts.silent);
+    const tok = getGoogleToken();
+    if (!tok) {
+      ev.localPending = true;
+      saveState();
+      if (!silent) {
+        showToast(googleCfg.clientId ? "Saved locally. Click Connect Google to sync." : "Event added locally");
+      }
+      return false;
+    }
     try {
-      const body = ev.time === "All Day"
-        ? { summary: ev.title, start: { date: ev.date }, end: { date: ev.date } }
-        : {
-            summary: ev.title,
-            start: { dateTime: `${ev.date}T${ev.time.length === 5 ? ev.time : "10:00"}:00+13:00`, timeZone: "Pacific/Auckland" },
-            end: { dateTime: `${ev.date}T${String(Math.min(23, Number((ev.time || "10:00").slice(0, 2)) + 1)).padStart(2, "0")}:${(ev.time || "10:00").slice(3, 5) || "00"}:00+13:00`, timeZone: "Pacific/Auckland" }
-          };
+      const normTime = normalizeTimeHHMM(ev.time);
+      ev.time = normTime;
+      let body;
+      if (normTime === "All Day") {
+        body = {
+          summary: ev.title,
+          start: { date: ev.date },
+          end: { date: addDaysISO(ev.date, 1) }
+        };
+      } else {
+        const offset = getNZOffsetForDate(ev.date);
+        const [hh, mm] = normTime.split(":").map(Number);
+        const endDate = hh >= 23 ? addDaysISO(ev.date, 1) : ev.date;
+        const endHH = String((hh + 1) % 24).padStart(2, "0");
+        const endMM = String(mm).padStart(2, "0");
+        body = {
+          summary: ev.title,
+          start: { dateTime: `${ev.date}T${normTime}:00${offset}`, timeZone: "Pacific/Auckland" },
+          end: { dateTime: `${endDate}T${endHH}:${endMM}:00${offset}`, timeZone: "Pacific/Auckland" }
+        };
+      }
       const res = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events", {
         method: "POST",
-        headers: { "Authorization": `Bearer ${googleAccessToken}`, "Content-Type": "application/json" },
+        headers: { "Authorization": `Bearer ${tok}`, "Content-Type": "application/json" },
         body: JSON.stringify(body)
       });
-      if (res.ok) {
-        const created = await res.json();
-        ev.googleEventId = created.id;
+      if (res.status === 401) {
+        clearGoogleToken();
+        ev.localPending = true;
         saveState();
+        render();
+        if (!silent) showToast("Google session expired. Click Reconnect Google to push.");
+        return false;
+      }
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        const msg = (errBody.error && errBody.error.message) || ("HTTP " + res.status);
+        ev.localPending = true;
+        saveState();
+        if (!silent) showToast("Google Calendar push failed: " + msg.slice(0, 70));
+        return false;
+      }
+      const created = await res.json();
+      ev.googleEventId = created.id;
+      ev.googleCalendarId = "primary";
+      ev.localPending = false;
+      googleCfg.lastSynced = new Date().toLocaleTimeString("en-NZ", { hour: "2-digit", minute: "2-digit" });
+      saveGoogleCfg(googleCfg);
+      saveState();
+      if (!silent) { render(); showToast("Synced event to Google Calendar!"); }
+      return true;
+    } catch (e) {
+      ev.localPending = true;
+      saveState();
+      if (!silent) showToast("Google Calendar push error: " + e.message);
+      return false;
+    }
+  }
+
+  async function deleteEventFromGoogle(ev) {
+    const tok = getGoogleToken();
+    if (!tok || !ev || !ev.googleEventId) return;
+    try {
+      const calId = ev.googleCalendarId || "primary";
+      const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events/${encodeURIComponent(ev.googleEventId)}`, {
+        method: "DELETE",
+        headers: { "Authorization": `Bearer ${tok}` }
+      });
+      if (res.status === 401) {
+        clearGoogleToken();
+        render();
+        showToast("Deleted locally; reconnect Google to delete remotely");
+      } else if (res.ok || res.status === 404 || res.status === 410) {
+        showToast("Deleted from Google Calendar");
       }
     } catch (e) {}
   }
 
-  async function pushTaskToGoogle(task) {
-    if (!googleAccessToken) return;
+  async function pushTaskToGoogle(task, opts) {
+    const silent = Boolean(opts && opts.silent);
+    const tok = getGoogleToken();
+    if (!tok) {
+      task.localPending = true;
+      saveState();
+      if (!silent) {
+        showToast(googleCfg.clientId ? "Task saved locally. Click Connect Google to sync." : "Task added locally");
+      }
+      return false;
+    }
     try {
-      const body = { title: task.title, status: task.done ? "completed" : "needsAction" };
+      const listId = task.googleListId || "@default";
+      const body = {
+        title: task.title,
+        status: task.done ? "completed" : "needsAction"
+      };
+      if (task.done) body.completed = new Date().toISOString();
+      else if (task.googleTaskId) body.completed = null;
       if (task.due && /^\d{4}-\d{2}-\d{2}$/.test(task.due)) body.due = task.due + "T00:00:00.000Z";
       const url = task.googleTaskId
-        ? `https://tasks.googleapis.com/tasks/v1/lists/@default/tasks/${encodeURIComponent(task.googleTaskId)}`
-        : "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks";
+        ? `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(task.googleTaskId)}`
+        : `https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks`;
       const res = await fetch(url, {
         method: task.googleTaskId ? "PATCH" : "POST",
-        headers: { "Authorization": `Bearer ${googleAccessToken}`, "Content-Type": "application/json" },
+        headers: { "Authorization": `Bearer ${tok}`, "Content-Type": "application/json" },
         body: JSON.stringify(body)
       });
-      if (res.ok && !task.googleTaskId) {
-        const created = await res.json();
-        task.googleTaskId = created.id;
+      if (res.status === 401) {
+        clearGoogleToken();
+        task.localPending = true;
         saveState();
+        render();
+        if (!silent) showToast("Google session expired. Click Reconnect Google to sync task.");
+        return false;
+      }
+      if (!res.ok) {
+        const errBody = await res.json().catch(() => ({}));
+        const msg = (errBody.error && errBody.error.message) || ("HTTP " + res.status);
+        task.localPending = true;
+        saveState();
+        if (!silent) showToast("Google Tasks sync failed: " + msg.slice(0, 70));
+        return false;
+      }
+      const saved = await res.json();
+      if (!task.googleTaskId && saved && saved.id) {
+        task.googleTaskId = saved.id;
+        task.googleListId = listId;
+      }
+      task.localPending = false;
+      googleCfg.lastSynced = new Date().toLocaleTimeString("en-NZ", { hour: "2-digit", minute: "2-digit" });
+      saveGoogleCfg(googleCfg);
+      saveState();
+      if (!silent) { render(); showToast(task.done ? "Task completed in Google Tasks!" : "Synced task to Google Tasks!"); }
+      return true;
+    } catch (e) {
+      task.localPending = true;
+      saveState();
+      if (!silent) showToast("Google Tasks sync error: " + e.message);
+      return false;
+    }
+  }
+
+  async function deleteTaskFromGoogle(task) {
+    const tok = getGoogleToken();
+    if (!tok || !task || !task.googleTaskId) return;
+    try {
+      const listId = task.googleListId || "@default";
+      const res = await fetch(`https://tasks.googleapis.com/tasks/v1/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(task.googleTaskId)}`, {
+        method: "DELETE",
+        headers: { "Authorization": `Bearer ${tok}` }
+      });
+      if (res.status === 401) {
+        clearGoogleToken();
+        render();
+        showToast("Deleted locally; reconnect Google to delete remotely");
+      } else if (res.ok || res.status === 404 || res.status === 410) {
+        showToast("Deleted from Google Tasks");
       }
     } catch (e) {}
   }
@@ -1515,18 +1776,24 @@
       </div>`;
     }
 
-    const filteredEvs = [...state.calendarEvents].filter(e => selectedDate ? e.date === selectedDate : e.date >= today).sort((a, b) => a.date.localeCompare(b.date));
-    const lists = ["All", "Urgent", "UoA", "Clubs", "Personal", "Finance"];
+    const filteredEvs = [...state.calendarEvents].filter(e => selectedDate ? e.date === selectedDate : e.date >= today).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+    const dynamicLists = Array.from(new Set(state.tasks.map(t => t.list).filter(Boolean)));
+    const lists = ["All", ...(dynamicLists.length ? dynamicLists : ["My Tasks", "Urgent", "UoA", "Clubs", "Personal", "Finance"])];
+    if (!lists.includes(taskFilter)) taskFilter = "All";
+    const selectLists = Array.from(new Set([...(dynamicLists.length ? dynamicLists : ["My Tasks"]), "Urgent", "UoA", "Clubs", "Personal", "Finance"]));
     const visTasks = state.tasks.filter(t => taskFilter === "All" || t.list === taskFilter);
     const doneT = state.tasks.filter(t => t.done).length, tPct = state.tasks.length ? Math.round((doneT / state.tasks.length) * 100) : 0;
+    const isGoogleLive = Boolean(getGoogleToken());
+    const pendingCount = state.calendarEvents.filter(e => e.localPending && !e.googleEventId).length + state.tasks.filter(t => t.localPending && !t.googleTaskId).length;
 
     return `
       <div class="bento-cal">
         <div class="glass-card">
           <div class="card-top">
             <span class="card-kicker">SCHEDULE · ${months[calMonth].toUpperCase()} ${calYear}</span>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button class="pill-btn pill-btn-white pill-btn-sm" id="calGoogleSyncBtn">${googleAccessToken ? "Sync Google Now" : "Connect Google"}</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <span class="status-chip">${isGoogleLive ? ("Google Live" + (googleCfg.lastSynced ? " · " + esc(googleCfg.lastSynced) : "")) : (pendingCount ? `${pendingCount} unsynced` : "Google Offline")}</span>
+              <button class="pill-btn pill-btn-white pill-btn-sm" id="calGoogleSyncBtn">${isGoogleLive ? "Sync Now" : (googleCfg.clientId ? "Reconnect Google" : "Connect Google")}</button>
               <button class="pill-btn pill-btn-sm" id="calPrevBtn">&lt;</button>
               <button class="pill-btn pill-btn-sm" id="calClearBtn">${selectedDate ? "All" : "Today"}</button>
               <button class="pill-btn pill-btn-sm" id="calNextBtn">&gt;</button>
@@ -1536,7 +1803,7 @@
           <div class="cal-grid" style="margin-bottom:14px;">${cells}</div>
           <form class="inline-form" id="addEventForm">
             <input class="g-input" type="date" name="date" value="${selectedDate || today}" required style="max-width:138px;" />
-            <input class="g-input" name="time" value="10:00" style="max-width:74px;" />
+            <input class="g-input" name="time" value="10:00" placeholder="10:00 or All Day" style="max-width:92px;" />
             <input class="g-input" name="title" placeholder="Add calendar event..." required />
             <button class="pill-btn pill-btn-white pill-btn-sm" type="submit">Add Event</button>
           </form>
@@ -1547,7 +1814,7 @@
             <div class="card-top"><span class="card-kicker">${selectedDate ? "DAY PLAN · " + selectedDate : "UPCOMING AGENDA"}</span><span class="status-chip">${filteredEvs.length}</span></div>
             <div class="glass-list" style="max-height:200px;overflow-y:auto;">
               ${filteredEvs.length === 0 ? `<div class="metric-sub">No events scheduled.</div>` : ""}
-              ${filteredEvs.map(e => `<div class="glass-row"><div class="row-body"><div class="row-title">${esc(e.title)}</div><div class="row-sub">${esc(e.date)} · ${esc(e.time)}</div></div><button class="icon-x" data-ev-del="${e.id}">x</button></div>`).join("")}
+              ${filteredEvs.map(e => `<div class="glass-row"><div class="row-body"><div class="row-title">${esc(e.title)}</div><div class="row-sub">${esc(e.date)} · ${esc(e.time)}${e.localPending && !e.googleEventId ? " · Pending sync" : ""}</div></div><button class="icon-x" data-ev-del="${e.id}">x</button></div>`).join("")}
             </div>
           </div>
 
@@ -1555,15 +1822,15 @@
             <div class="card-top"><span class="card-kicker">GOOGLE TASKS</span><span class="status-chip">${tPct}% Done</span></div>
             <div class="glass-progress"><div class="glass-progress-fill" style="width:${tPct}%"></div></div>
             <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:10px;">
-              ${lists.map(l => `<button class="pill-btn pill-btn-sm ${taskFilter === l ? "pill-btn-white" : ""}" data-task-filter="${l}">${l}</button>`).join("")}
+              ${lists.map(l => `<button class="pill-btn pill-btn-sm ${taskFilter === l ? "pill-btn-white" : ""}" data-task-filter="${esc(l)}">${esc(l)}</button>`).join("")}
             </div>
             <form class="inline-form" id="addTaskForm" style="margin-top:0;margin-bottom:10px;">
               <input class="g-input" name="title" placeholder="Add a task..." required />
-              <select class="g-select" name="list"><option>Urgent</option><option>UoA</option><option>Clubs</option><option>Personal</option><option>Finance</option></select>
+              <select class="g-select" name="list">${selectLists.map(l => `<option>${esc(l)}</option>`).join("")}</select>
               <button class="pill-btn pill-btn-white pill-btn-sm" type="submit">+</button>
             </form>
             <div class="glass-list" style="max-height:220px;overflow-y:auto;">
-              ${visTasks.map(t => `<div class="glass-row ${t.done ? "done" : ""}"><input type="checkbox" data-task-toggle="${t.id}" ${t.done ? "checked" : ""} /><div class="row-body"><div class="row-title">${esc(t.title)}</div><div class="row-sub">${esc(t.list)} · Due ${esc(t.due)}</div></div><button class="icon-x" data-task-del="${t.id}">x</button></div>`).join("")}
+              ${visTasks.map(t => `<div class="glass-row ${t.done ? "done" : ""}"><input type="checkbox" data-task-toggle="${t.id}" ${t.done ? "checked" : ""} /><div class="row-body"><div class="row-title">${esc(t.title)}</div><div class="row-sub">${esc(t.list)} · Due ${esc(t.due)}${t.localPending && !t.googleTaskId ? " · Pending sync" : ""}</div></div><button class="icon-x" data-task-del="${t.id}">x</button></div>`).join("")}
             </div>
           </div>
         </div>
@@ -1830,11 +2097,13 @@
         state.university.courses.push({ id: uid("c"), code: fd.get("code"), title: fd.get("title"), term: fd.get("term") || "Semester 2 2027", points: Number(fd.get("points") || 15), simGrade: 7, schedule: "TBA", targetGrade: "A-", modules: [{ id: uid("m"), text: "Enrolment confirmed", done: true }] });
         showToast(`Added course ${fd.get("code")}`);
       } else if (m === "task") {
-        state.tasks.unshift({ id: uid("t"), title: fd.get("title"), list: fd.get("list"), due: fd.get("due"), priority: "Medium", done: false });
-        showToast("Task added");
+        const nt = { id: uid("t"), title: fd.get("title"), list: fd.get("list"), due: fd.get("due"), priority: "Medium", done: false, localPending: true };
+        state.tasks.unshift(nt);
+        pushTaskToGoogle(nt);
       } else if (m === "event") {
-        state.calendarEvents.push({ id: uid("ev"), date: fd.get("date"), time: fd.get("time") || "10:00", title: fd.get("title"), category: "Personal", note: "Added via Hub" });
-        showToast("Calendar event added");
+        const ev = { id: uid("ev"), date: fd.get("date"), time: normalizeTimeHHMM(fd.get("time") || "10:00"), title: fd.get("title"), category: "Personal", note: "Added via Hub", localPending: true };
+        state.calendarEvents.push(ev);
+        pushEventToGoogle(ev);
       } else if (m === "club") {
         state.extracurriculars.activityLogs.unshift({ id: uid("ec"), date: today, org: fd.get("org"), description: fd.get("description"), distinction: "Logged via Hub", hours: Number(fd.get("hours")), pillar: fd.get("pillar") });
         showToast(`Logged ${fd.get("hours")}h for ${fd.get("org")}`);
@@ -1863,7 +2132,7 @@
           <input class="g-input" name="clientId" placeholder="Google OAuth Web Client ID (xxx.apps.googleusercontent.com)" value="${esc(googleCfg.clientId)}" />
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button class="pill-btn pill-btn-sm" type="submit">Save Client ID</button>
-            <button class="pill-btn pill-btn-white pill-btn-sm" type="button" id="googleConnectBtn">${googleAccessToken ? "Sync Calendar & Tasks Now" : "Connect & Sync Google"}</button>
+            <button class="pill-btn pill-btn-white pill-btn-sm" type="button" id="googleConnectBtn">${getGoogleToken() ? "Sync Calendar & Tasks Now" : "Connect & Sync Google"}</button>
           </div>
         </form>
         <div class="row-sub" style="margin-top:6px;">100% free via Google Cloud OAuth (origin: <code>https://mys3ticzs.github.io</code>). Syncs Calendar events & Google Tasks 2-way.</div>
@@ -1887,8 +2156,8 @@
     document.getElementById("googleConnectBtn").onclick = () => {
       const inp = document.querySelector("#googleCfgForm input[name='clientId']");
       if (inp && inp.value.trim()) { googleCfg.clientId = inp.value.trim(); saveGoogleCfg(googleCfg); }
-      if (googleAccessToken) pullGoogleCalendarAndTasks();
-      else connectAndSyncGoogle();
+      if (getGoogleToken()) pullGoogleCalendarAndTasks({ silent: false });
+      else connectAndSyncGoogle(false);
     };
     document.getElementById("gistCfgForm").onsubmit = (e) => { e.preventDefault(); const fd = new FormData(e.target); gistCfg.token = String(fd.get("token") || "").trim(); gistCfg.gistId = String(fd.get("gistId") || "").trim(); gistCfg.autoSync = Boolean(fd.get("autoSync")); saveGistCfg(gistCfg); showToast("Gist settings saved"); };
     document.getElementById("gistPushBtn").onclick = () => pushToGist(false);
@@ -2023,20 +2292,46 @@
     if (next) next.onclick = () => { calMonth++; if (calMonth > 11) { calMonth = 0; calYear++; } selectedDate = ""; render(); };
     if (clr) clr.onclick = () => { if (selectedDate) selectedDate = ""; else { const td = getTodayNZ().split("-").map(Number); calYear = td[0]; calMonth = td[1] - 1; } render(); };
     document.querySelectorAll("[data-cal-date]").forEach(c => c.onclick = () => { selectedDate = selectedDate === c.dataset.calDate ? "" : c.dataset.calDate; render(); });
-    document.querySelectorAll("[data-ev-del]").forEach(b => b.onclick = () => { state.calendarEvents = state.calendarEvents.filter(x => x.id !== b.dataset.evDel); saveState(); render(); showToast("Event deleted"); });
+    document.querySelectorAll("[data-ev-del]").forEach(b => b.onclick = () => {
+      const targetEv = state.calendarEvents.find(x => x.id === b.dataset.evDel);
+      state.calendarEvents = state.calendarEvents.filter(x => x.id !== b.dataset.evDel);
+      saveState(); render();
+      if (targetEv && targetEv.googleEventId && getGoogleToken()) deleteEventFromGoogle(targetEv);
+      else showToast("Event deleted");
+    });
     const calSyncBtn = document.getElementById("calGoogleSyncBtn");
     if (calSyncBtn) calSyncBtn.onclick = () => {
       if (!googleCfg.clientId) openSyncModal();
-      else if (googleAccessToken) pullGoogleCalendarAndTasks();
-      else connectAndSyncGoogle();
+      else if (getGoogleToken()) pullGoogleCalendarAndTasks({ silent: false });
+      else connectAndSyncGoogle(false);
     };
     const evForm = document.getElementById("addEventForm");
-    if (evForm) evForm.onsubmit = (e) => { e.preventDefault(); const fd = new FormData(evForm); const ev = { id: uid("ev"), date: fd.get("date"), time: fd.get("time") || "10:00", title: fd.get("title"), category: "Personal", note: "Added locally" }; state.calendarEvents.push(ev); pushEventToGoogle(ev); saveState(); render(); showToast(googleAccessToken ? "Event added & pushed to Google" : "Event added"); };
+    if (evForm) evForm.onsubmit = (e) => {
+      e.preventDefault();
+      const fd = new FormData(evForm);
+      const ev = { id: uid("ev"), date: fd.get("date"), time: normalizeTimeHHMM(fd.get("time") || "10:00"), title: fd.get("title"), category: "Personal", note: "Added locally", localPending: true };
+      state.calendarEvents.push(ev);
+      saveState(); render();
+      pushEventToGoogle(ev);
+    };
     document.querySelectorAll("[data-task-filter]").forEach(b => b.onclick = () => { taskFilter = b.dataset.taskFilter; render(); });
-    document.querySelectorAll("[data-task-toggle]").forEach(cb => cb.onchange = () => { const t = state.tasks.find(x => x.id === cb.dataset.taskToggle); if (t) { t.done = cb.checked; pushTaskToGoogle(t); saveState(); render(); } });
-    document.querySelectorAll("[data-task-del]").forEach(b => b.onclick = () => { state.tasks = state.tasks.filter(x => x.id !== b.dataset.taskDel); saveState(); render(); });
+    document.querySelectorAll("[data-task-toggle]").forEach(cb => cb.onchange = () => { const t = state.tasks.find(x => x.id === cb.dataset.taskToggle); if (t) { t.done = cb.checked; saveState(); render(); pushTaskToGoogle(t); } });
+    document.querySelectorAll("[data-task-del]").forEach(b => b.onclick = () => {
+      const targetTask = state.tasks.find(x => x.id === b.dataset.taskDel);
+      state.tasks = state.tasks.filter(x => x.id !== b.dataset.taskDel);
+      saveState(); render();
+      if (targetTask && targetTask.googleTaskId && getGoogleToken()) deleteTaskFromGoogle(targetTask);
+      else showToast("Task deleted");
+    });
     const tForm = document.getElementById("addTaskForm");
-    if (tForm) tForm.onsubmit = (e) => { e.preventDefault(); const fd = new FormData(tForm); const nt = { id: uid("t"), title: fd.get("title"), list: fd.get("list"), due: getTodayNZ(), priority: "Medium", done: false }; state.tasks.unshift(nt); pushTaskToGoogle(nt); saveState(); render(); showToast(googleAccessToken ? "Task added & pushed to Google" : "Task added"); };
+    if (tForm) tForm.onsubmit = (e) => {
+      e.preventDefault();
+      const fd = new FormData(tForm);
+      const nt = { id: uid("t"), title: fd.get("title"), list: fd.get("list"), due: getTodayNZ(), priority: "Medium", done: false, localPending: true };
+      state.tasks.unshift(nt);
+      saveState(); render();
+      pushTaskToGoogle(nt);
+    };
 
     // Goals CRUD
     const cgBtn = document.getElementById("closeAddGoalBtn"); if (cgBtn) cgBtn.onclick = () => { showAddGoal = false; render(); };
@@ -2114,7 +2409,13 @@
     showToast("Exported .ICS calendar");
   }
 
-  document.querySelectorAll(".rail-btn[data-tab]").forEach((btn) => { btn.addEventListener("click", () => { activeTab = btn.dataset.tab; render(); }); });
+  document.querySelectorAll(".rail-btn[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      activeTab = btn.dataset.tab;
+      render();
+      if (activeTab === "calendar" || activeTab === "overview") maybeAutoPullGoogle(false);
+    });
+  });
   document.getElementById("quickLogOpenBtn").addEventListener("click", () => openModal(activeTab === "finance" ? "shift" : activeTab === "health" ? "workout" : activeTab === "calendar" ? "event" : activeTab === "extracurriculars" ? "club" : "study"));
   document.getElementById("syncOpenBtn").addEventListener("click", openSyncModal);
   document.getElementById("quickModal").addEventListener("click", (e) => { if (e.target.id === "quickModal") closeModal(); });
@@ -2138,4 +2439,8 @@
   });
 
   render();
+  if (getGoogleToken()) maybeAutoPullGoogle(true);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) maybeAutoPullGoogle(false); });
+  window.addEventListener("focus", () => maybeAutoPullGoogle(false));
+  setInterval(() => { if (!document.hidden && getGoogleToken()) maybeAutoPullGoogle(false); }, 60000);
 })();
